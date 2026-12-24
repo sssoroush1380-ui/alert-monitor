@@ -1,16 +1,26 @@
 name: alert-monitor
 
+# GitHub runs schedules late or skips them when busy (a 5-minute cron was firing only a few
+# times a day), so instead each run keeps checking every few minutes for ~5.5 hours and then
+# starts the next run itself. The hourly schedule only restarts the chain if it ever breaks:
+# while a run is active, a scheduled run just waits in the queue.
 on:
   schedule:
-    - cron: '*/5 * * * *'
+    - cron: '17 * * * *'
   workflow_dispatch:
 
-concurrency: alert-monitor
+concurrency:
+  group: alert-monitor
+  cancel-in-progress: false
+
+permissions:
+  actions: write    # to start the next run
+  contents: read
 
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -19,17 +29,25 @@ jobs:
       - uses: actions/cache/restore@v4
         with:
           path: state.json
-          key: state-${{ github.run_id }}
+          key: state-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: state-
-      - run: node monitor.mjs
+      - run: node monitor.mjs --loop
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
           HEARTBEAT_HOURS: ${{ vars.HEARTBEAT_HOURS }}
           TELEGRAM_CHANNELS: ${{ vars.TELEGRAM_CHANNELS }}
-      # Save state even if a send failed, so the next run doesn't repeat alerts.
+          LOOP_MINUTES: ${{ vars.LOOP_MINUTES || '330' }}
+          POLL_SECONDS: ${{ vars.POLL_SECONDS || '180' }}
+      # Save state even if something failed, so the next run doesn't repeat alerts.
       - uses: actions/cache/save@v4
         if: always() && hashFiles('state.json') != ''
         with:
           path: state.json
-          key: state-${{ github.run_id }}
+          key: state-${{ github.run_id }}-${{ github.run_attempt }}
+      # Hand over to the next run. Only after a normal finish, so a crashing run can't loop.
+      - name: Start next run
+        if: success()
+        run: gh api -X POST "repos/${{ github.repository }}/actions/workflows/monitor.yml/dispatches" -f ref="${{ github.ref_name }}"
+        env:
+          GH_TOKEN: ${{ github.token }}
