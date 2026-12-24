@@ -8,6 +8,11 @@ on:
   schedule:
     - cron: '17 * * * *'
   workflow_dispatch:
+    inputs:
+      test:
+        description: 'Send a test message to the Telegram bot first'
+        type: boolean
+        default: false
 
 concurrency:
   group: alert-monitor
@@ -31,6 +36,12 @@ jobs:
           path: state.json
           key: state-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: state-
+      - name: Send test message
+        if: inputs.test
+        run: node monitor.mjs --test
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
       - run: node monitor.mjs --loop
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
