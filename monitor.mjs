@@ -1,10 +1,15 @@
 // Early-warning monitor. Node 18+, no dependencies.
 // Env: BOT_TOKEN (bot API token), CHAT_ID (your chat id).
 // Optional env: TELEGRAM_CHANNELS (comma-separated, overrides the default list),
-//               HEARTBEAT_HOURS (send an "I'm alive" message every N hours; off if unset).
-// State (already-seen posts, cooldown, source health) is kept in state.json.
+//               HEARTBEAT_HOURS (send an "I'm alive" message every N hours; off if unset),
+//               LOOP_MINUTES (how long --loop keeps checking), POLL_SECONDS (gap between checks).
+// Usage: node monitor.mjs          one check
+//        node monitor.mjs --loop   keep checking for LOOP_MINUTES (used by the workflow)
+//        node monitor.mjs --test   send a test message
+// State (already-seen posts, cooldowns, source health) is kept in state.json.
 import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import { newsMatch, tgMatch, normalize } from './rules.mjs';
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -14,24 +19,23 @@ export const CONFIG = {
   telegramChannels: (process.env.TELEGRAM_CHANNELS || 'VahidOnline')
     .split(',').map((s) => s.trim()).filter(Boolean),
   newsQueries: [
-    // [query, hl, gl, ceid]
-    ['Iran strike OR strikes OR attack OR explosions when:1h', 'en-US', 'US', 'US:en'],
-    ['حمله انفجار ایران when:1h', 'fa', 'IR', 'IR:fa'],
+    // [query, hl, gl, ceid]. Google News has no Iran edition, so Persian queries return nothing.
+    ['Iran (strike OR strikes OR airstrike OR attack OR explosion OR explosions OR blast) when:1h', 'en-US', 'US', 'US:en'],
   ],
-  tgWindowMin: 90,        // ignore channel posts older than this (dedup is by post id)
-  newsWindowMin: 60,      // news items must be this fresh
-  newsMinPublishers: 3,   // distinct outlets needed for a multi-source alert
-  cooldownMin: 180,       // min gap between multi-source alerts...
-  escalationFactor: 2,    // ...unless the outlet count has grown by this factor
-  failAlertRuns: 6,       // warn after a source fails this many runs in a row (~30 min)
+  tgWindowMin: 90,         // ignore channel posts older than this (dedup is by post id)
+  placeCooldownMin: 60,    // after a WATCH for a place, new eyewitness reports there wait this long
+  reportCooldownHours: 24, // ...and follow-up news reports about it wait this long
+  repostWindowHours: 24,   // a post whose text repeats an earlier alert is skipped
+  newsWindowMin: 60,       // news items must be this fresh
+  newsMinPublishers: 3,    // distinct outlets needed for a multi-source alert
+  cooldownMin: 180,        // min gap between multi-source alerts...
+  escalationFactor: 2,     // ...unless the outlet count has grown by this factor
+  failAlertMin: 30,        // warn when a source has been failing this long
   fetchTimeoutMs: 15_000,
-  seenMax: 1000,
+  seenMax: 2000,
+  loopMinutes: Number(process.env.LOOP_MINUTES) || 330,
+  pollSeconds: Number(process.env.POLL_SECONDS) || 180,
 };
-
-const TARGET = /iran|tehran|isfahan|natanz|fordow|tabriz|shiraz|bushehr|kermanshah|ایران|تهران|اصفهان|نطنز|فردو|تبریز|شیراز|بوشهر|کرمانشاه/i;
-const ATTACK = /air ?strikes?|\bstrik(e|es|ing)\b|struck|attack(ed|s|ing)?|bomb(ed|s|ing)?|missiles?|drones?|explosions?|blasts?|air defen[cs]e|حمله|حملات|انفجار|موشک|پدافند|بمباران|پهپاد/i;
-const ACTOR = /israel|\bidf\b|united states|american|pentagon|اسرائیل|آمریکا|امریکا/i;
-const ACTOR_CS = /\bUS\b|\bU\.S\.|\bUSA\b/; // case-sensitive so the pronoun "us" doesn't match
 
 // ---------- Text helpers ----------
 const ENTITIES = { quot: '"', apos: "'", lt: '<', gt: '>', amp: '&', nbsp: ' ' };
@@ -47,12 +51,8 @@ export const strip = (h) =>
     })
     .replace(/\s+/g, ' ').trim();
 
-// Arabic yeh/kaf -> Persian, drop zero-width joiners, so Persian keywords match reliably.
-export const normalize = (s) =>
-  s.replace(/[يى]/g, 'ی').replace(/ك/g, 'ک').replace(/[‌‍‏]/g, '');
-
-export const isAttack = (s) => { const t = normalize(s); return TARGET.test(t) && ATTACK.test(t); };
-export const hasActor = (s) => { const t = normalize(s); return ACTOR.test(t) || ACTOR_CS.test(t); };
+// Short fingerprint of a post's opening, to catch the channel reposting the same text.
+export const fingerprint = (s) => normalize(s).replace(/[^\p{L}\p{N}]+/gu, '').slice(0, 80);
 
 // ---------- Parsers ----------
 // Public web preview of a channel (the bot API cannot read channels you do not admin).
@@ -125,80 +125,103 @@ async function send(text) {
 }
 
 // ---------- State ----------
-function loadState(file) {
-  const base = { seen: [], lastNewsAlert: 0, lastNewsCount: 0, failures: {}, lastHeartbeat: 0 };
+export function loadState(file) {
+  const base = {
+    seen: [], lastNewsAlert: 0, lastNewsCount: 0, failures: {}, lastHeartbeat: 0,
+    placeAlerts: {}, recentPosts: {},
+  };
   if (!fs.existsSync(file)) return { ...base, fresh: true };
   try {
-    return { ...base, ...JSON.parse(fs.readFileSync(file, 'utf8')) };
+    const s = { ...base, ...JSON.parse(fs.readFileSync(file, 'utf8')) };
+    // Older state files counted failures as a number of runs; start those over.
+    for (const k of Object.keys(s.failures)) if (typeof s.failures[k] !== 'object') delete s.failures[k];
+    return s;
   } catch (e) {
     console.error(`state.json unreadable, starting over: ${e.message}`);
     return { ...base, fresh: true };
   }
 }
 
-// Track consecutive failures per source; returns messages for sources that just crossed
-// the threshold or just recovered.
-function trackHealth(state, source, ok, err) {
-  const prev = state.failures[source] ?? 0;
+// Track how long each source has been failing; returns messages when one has been down
+// for failAlertMin, and when it recovers after that.
+function trackHealth(state, source, ok, err, now) {
+  const f = state.failures[source];
   if (ok) {
     delete state.failures[source];
-    return prev >= CONFIG.failAlertRuns ? [`RECOVERED: ${source} is reachable again.`] : [];
+    return f?.alerted ? [`RECOVERED: ${source} is reachable again.`] : [];
   }
-  state.failures[source] = prev + 1;
-  return prev + 1 === CONFIG.failAlertRuns
-    ? [`MONITOR PROBLEM: ${source} has failed ${prev + 1} runs in a row.\nLast error: ${err}\nAlerts from this source are not working.`]
-    : [];
+  const cur = state.failures[source] = f ?? { since: now, alerted: false };
+  if (!cur.alerted && now - cur.since >= CONFIG.failAlertMin * MIN) {
+    cur.alerted = true;
+    return [`MONITOR PROBLEM: ${source} has been failing for ${Math.round((now - cur.since) / MIN)} min.\n` +
+      `Last error: ${err}\nAlerts from this source are not working.`];
+  }
+  return [];
 }
 
-// ---------- Main ----------
-export async function run({ now = Date.now(), stateFile = 'state.json' } = {}) {
-  const state = loadState(stateFile);
+const ago = (now, ts) => `${Math.max(0, Math.round((now - ts) / MIN))} min ago`;
+
+// ---------- One check ----------
+export async function check(state, now = Date.now()) {
   const seen = new Set(state.seen);
   const alerts = [];
   const health = [];
 
-  // Fetch everything in parallel.
   const [tgResults, newsResults] = await Promise.all([
     Promise.allSettled(CONFIG.telegramChannels.map((ch) => getText(`https://t.me/s/${ch}`))),
     Promise.allSettled(CONFIG.newsQueries.map(([q, hl, gl, ceid]) =>
       getText(`https://news.google.com/rss/search?q=${encodeURIComponent(q)}&hl=${hl}&gl=${gl}&ceid=${ceid}`))),
   ]);
 
+  // Forget old cooldown / repost entries.
+  for (const [k, ts] of Object.entries(state.placeAlerts)) if (now - ts > CONFIG.reportCooldownHours * HOUR) delete state.placeAlerts[k];
+  for (const [k, ts] of Object.entries(state.recentPosts)) {
+    if (now - ts > CONFIG.repostWindowHours * HOUR) delete state.recentPosts[k];
+  }
+
   // 1) Telegram channels: fast, single source, unverified
   CONFIG.telegramChannels.forEach((ch, i) => {
     const res = tgResults[i];
-    let posts = [];
-    if (res.status === 'fulfilled') posts = parseChannel(res.value);
-    const ok = res.status === 'fulfilled' && posts.length > 0; // empty = layout changed or blocked
+    const posts = res.status === 'fulfilled' ? parseChannel(res.value) : [];
+    const ok = posts.length > 0; // empty = layout changed or blocked
     const err = res.status === 'rejected' ? res.reason?.message : 'no posts parsed (page layout changed?)';
     if (!ok) console.error(`telegram:${ch}: ${err}`);
-    health.push(...trackHealth(state, `Telegram channel ${ch}`, ok, err));
+    health.push(...trackHealth(state, `Telegram channel ${ch}`, ok, err, now));
 
     for (const p of posts.sort((a, b) => a.ts - b.ts)) {
       if (seen.has(p.id)) continue;
       seen.add(p.id);
       // On the very first run just record what's there, don't replay old posts.
       if (state.fresh || now - p.ts > CONFIG.tgWindowMin * MIN) continue;
-      if (isAttack(p.text)) {
-        alerts.push(`WATCH (single source: ${ch}, unverified)\n${p.text.slice(0, 600)}\n${p.url}`);
-      }
+      const m = tgMatch(p.text);
+      if (!m) continue;
+      const fp = fingerprint(p.text);
+      if (state.recentPosts[fp]) { console.log(`skip repost ${p.id}`); continue; }
+      state.recentPosts[fp] = now;
+      const last = state.placeAlerts[m.place];
+      const quiet = m.kind === 'eyewitness' ? CONFIG.placeCooldownMin * MIN : CONFIG.reportCooldownHours * HOUR;
+      if (last && now - last < quiet) { console.log(`skip ${p.id}: ${m.place} cooling down`); continue; }
+      state.placeAlerts[m.place] = now;
+      const label = m.kind === 'eyewitness' ? 'eyewitness reports' : 'report';
+      alerts.push(`WATCH: ${m.place} (${label}, ${ch}, unverified, ${ago(now, p.ts)})\n${p.text.slice(0, 600)}\n${p.url}`);
     }
   });
 
-  // 2) News: needs several independent outlets
+  // 2) News: needs several independent outlets reporting a current attack
   const hits = new Map();
   CONFIG.newsQueries.forEach(([q], i) => {
     const res = newsResults[i];
     const ok = res.status === 'fulfilled';
     if (!ok) console.error(`news "${q}": ${res.reason?.message}`);
-    health.push(...trackHealth(state, `Google News query "${q}"`, ok, res.reason?.message));
+    health.push(...trackHealth(state, 'Google News', ok, res.reason?.message, now));
     if (!ok) return;
     for (const it of parseNews(res.value)) {
-      if (now - it.ts < CONFIG.newsWindowMin * MIN && isAttack(it.title) && hasActor(it.title)) {
-        const key = (it.publisher || it.link).toLowerCase();
-        const prev = hits.get(key);
-        if (!prev || it.ts > prev.ts) hits.set(key, it);
-      }
+      if (!(now - it.ts < CONFIG.newsWindowMin * MIN)) continue;
+      const m = newsMatch(it.title);
+      if (!m) continue;
+      const key = (it.publisher || it.link).toLowerCase();
+      const prev = hits.get(key);
+      if (!prev || it.ts > prev.ts) hits.set(key, it);
     }
   });
 
@@ -208,11 +231,11 @@ export async function run({ now = Date.now(), stateFile = 'state.json' } = {}) {
       hits.size >= state.lastNewsCount * CONFIG.escalationFactor;
     if (cooledDown || escalated) {
       const list = [...hits.values()].sort((a, b) => b.ts - a.ts).slice(0, 6)
-        .map((i) => `- ${i.publisher || 'unknown'} (${Math.round((now - i.ts) / MIN)} min ago): ${i.title}\n  ${i.link}`)
+        .map((i) => `- ${i.publisher || 'unknown'} (${ago(now, i.ts)}): ${i.title}\n  ${i.link}`)
         .join('\n');
       const head = escalated
         ? `ALERT UPDATE: now ${hits.size} outlets (was ${state.lastNewsCount})`
-        : `ALERT: ${hits.size} outlets in the last ${CONFIG.newsWindowMin} min`;
+        : `ALERT: ${hits.size} outlets report an attack in the last ${CONFIG.newsWindowMin} min`;
       alerts.push(`${head}\n${list}`);
       state.lastNewsAlert = now;
       state.lastNewsCount = hits.size;
@@ -222,22 +245,26 @@ export async function run({ now = Date.now(), stateFile = 'state.json' } = {}) {
   // 3) Optional heartbeat so you know the monitor is still running.
   const hb = Number(process.env.HEARTBEAT_HOURS);
   if (hb > 0 && now - state.lastHeartbeat > hb * HOUR) {
-    const broken = Object.keys(state.failures).filter((s) => state.failures[s] >= CONFIG.failAlertRuns);
+    const broken = Object.keys(state.failures).filter((s) => state.failures[s].alerted);
     health.push(`Heartbeat: monitor is running. ${broken.length ? `Failing: ${broken.join(', ')}` : 'All sources OK.'}`);
     state.lastHeartbeat = now;
   }
 
-  // Send everything; one failed send must not stop the others or lose state.
+  delete state.fresh;
+  state.seen = [...seen].slice(-CONFIG.seenMax);
+  return { alerts, health, newsHits: hits.size };
+}
+
+// Run one check, send what it found, save state. One failed send must not stop the others.
+async function runOnce(state, stateFile) {
+  const { alerts, health, newsHits } = await check(state);
+  fs.writeFileSync(stateFile, JSON.stringify(state)); // save before sending: never re-send on a crash
   let sendErrors = 0;
   for (const a of [...alerts, ...health]) {
     try { await send(a); } catch (e) { sendErrors++; console.error(e.message); }
   }
-
-  delete state.fresh;
-  state.seen = [...seen].slice(-CONFIG.seenMax);
-  fs.writeFileSync(stateFile, JSON.stringify(state));
-  console.log(`done: ${alerts.length} alert(s), ${health.length} status message(s), ${hits.size} outlet hit(s)`);
-  if (sendErrors) throw new Error(`${sendErrors} message(s) could not be sent`);
+  console.log(`${new Date().toISOString()} ${alerts.length} alert(s), ${health.length} status, ${newsHits} news hit(s)`);
+  return sendErrors;
 }
 
 async function main() {
@@ -246,7 +273,20 @@ async function main() {
     await send('Test OK: the monitor can reach you.');
     return;
   }
-  await run();
+  const stateFile = 'state.json';
+  const state = loadState(stateFile);
+  if (!process.argv.includes('--loop')) {
+    if (await runOnce(state, stateFile)) process.exitCode = 1;
+    return;
+  }
+  const end = Date.now() + CONFIG.loopMinutes * MIN;
+  while (true) {
+    const started = Date.now();
+    try { await runOnce(state, stateFile); } catch (e) { console.error('check failed:', e); }
+    const next = started + CONFIG.pollSeconds * 1000;
+    if (next >= end) break;
+    await new Promise((res) => setTimeout(res, Math.max(0, next - Date.now())));
+  }
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
